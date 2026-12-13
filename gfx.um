@@ -21,14 +21,42 @@ Original maze axes:
     Z: upward
 */
 
-const deg* = std::pi / 180.0
+const (
+    deg* = std::pi / 180.0
+    tiles = 4
+    chunkSize = tiles * 2.56
+)
 
 type (
     Quad = [4]mat::Vec
 
+    Plane = struct {
+        height: real
+        up: bool
+        mips: []image::Image
+    }
+
+    Chunk = struct {
+        poly: []mat::Vec
+        origin, center: mat::Vec
+        radius: real
+    }
+
+    Cell = struct {
+        planes: []Plane
+        chunks: []Chunk
+    }
+
+    Group = struct {
+        height: int
+        mips: []image::Image
+        edges: [][2]mat::Vec
+    }
+
     Scene* = struct {
         maze: mazes::Maze
         texture: mazes::Texture
+        cells: [][2]Cell
     }
 
     Camera* = struct {
@@ -37,6 +65,7 @@ type (
         width, height, near: real
         dpm: real
         fovLeft, fovRight: mat::Vec 
+        frustum: [4]mat::Vec
     }
 )
 
@@ -57,6 +86,11 @@ fn (camera: ^Camera) setup*(pos: mat::Vec, rot: mat::Mat, width, height, fov, dp
     camera.dpm = dpi / 0.0254
     camera.fovLeft  = camera.rot.mulv({camera.near, -camera.width / 2.0, 0.0}.mul(1.0 / camera.dpm)).add(camera.pos)
     camera.fovRight = camera.rot.mulv({camera.near,  camera.width / 2.0, 0.0}.mul(1.0 / camera.dpm)).add(camera.pos)    
+
+    halfW, halfH := width / 2.0 / camera.near, height / 2.0 / camera.near
+    for i, k in [4]mat::Vec{{halfW, 1, 0}, {halfW, -1, 0}, {halfH, 0, 1}, {halfH, 0, -1}} {
+        camera.frustum[i] = rot.mulv(k.normalize())
+    }
 }
 
 fn (camera: ^Camera) visible(line: [2]mat::Vec): bool {
@@ -217,12 +251,13 @@ fn (camera: ^Camera) renderBackground(textures: ^mazes::Texture) {
 }
 
 fn (camera: ^Camera) renderStaticItem(item: ^mazes::StaticItem, textures: ^mazes::Texture) {
+    if item.heights[1] == item.heights[0] {
+        return
+    }
+
     textures.buildTiles(item)    
 
     tileHeights := item.heights
-    if tileHeights[1] == tileHeights[0] {
-        tileHeights[1] += 4
-    }
 
     tex := item.tileTexture
     std::assert(tex.validate())
@@ -268,7 +303,87 @@ fn (camera: ^Camera) renderStaticItem(item: ^mazes::StaticItem, textures: ^mazes
     }
 }
 
-fn (camera: ^Camera) traverse(scene: ^Scene, root: int = 0) {
+fn clip(poly: []mat::Vec, k: mat::Vec, k0: real): []mat::Vec {
+    var res: []mat::Vec
+
+    for i, p in poly {
+        q := poly[(i + 1) % len(poly)]
+        sp, sq := k.dot(p) + k0, k.dot(q) + k0
+
+        if sp >= 0.0 {
+            res = append(res, p)
+        }
+
+        if sp * sq < 0.0 {
+            res = append(res, p.add(q.sub(p).mul(sp / (sp - sq))))
+        }
+    }
+
+    return res
+}
+
+fn (camera: ^Camera) renderChunk(chunk: ^Chunk, plane: ^Plane) {
+    poly := chunk.poly
+
+    for _, k in camera.frustum {
+        k0 := k[2] * plane.height - k.dot(camera.pos)
+        dist := k.dot(chunk.center) + k0
+
+        if dist < -chunk.radius {
+            return
+        }
+
+        if dist < chunk.radius {
+            poly = clip(poly, k, k0)
+        }
+    }
+
+    if len(poly) < 3 {
+        return
+    }
+
+    screen := make([]th::Vf2, len(poly))
+    uv := make([]th::Vf2, len(poly))
+    depth := 1e9
+
+    for i, p in poly {
+        v := camera.invRot.mulv(mat::Vec{p[0], p[1], plane.height}.sub(camera.pos))
+        screen[i] = camera.perspective(v)
+        uv[i] = th::Vf2{p[1] - chunk.origin[1], chunk.origin[0] - p[0]}.divf(chunkSize)
+
+        if v[0] < depth {
+            depth = v[0]
+        }
+    }
+
+    texels := plane.mips[0].getDims().x / chunkSize * depth / camera.near * sqrt(depth / fabs(plane.height - camera.pos[2]))
+    level := 0
+    for texels >= 2.0 && level < len(plane.mips) - 1 {
+        texels /= 2.0
+        level++
+    }
+
+    tex := plane.mips[level]
+    for i := 1; i < len(poly) - 1; i += 2 {
+        j := i + 2 < len(poly) ? i + 2 : i + 1
+        tex.cropQuad({uv[0], uv[i], uv[i + 1], uv[j]})
+        tex.drawOnQuad({screen[0], screen[i], screen[i + 1], screen[j]})
+    }
+}
+
+fn (camera: ^Camera) renderCell(cell: ^Cell) {
+    n := len(cell.planes)
+    for i := 0; i < 2 * n; i++ {
+        plane := &cell.planes[i < n ? i : 2 * n - 1 - i]
+        if plane.up == (i < n) && plane.up == (plane.height > camera.pos[2]) {
+            for _, chunk^ in cell.chunks {
+                camera.renderChunk(chunk, plane)
+            }
+        }
+    }
+}
+
+fn (camera: ^Camera) traverse(scene: ^Scene, root: int = 0, cell: ^Cell = null) {
     index := root
 
     for index != -1 {
@@ -278,24 +393,27 @@ fn (camera: ^Camera) traverse(scene: ^Scene, root: int = 0) {
 
         if rightFromLine(camera.pos, line) {
             // Camera is to the right of the root item - traverse the left subtree first
-            camera.traverse(scene, node.indices.left)
+            camera.traverse(scene, node.indices.left, &scene.cells[index][0])
 
             // Render the root item
             camera.renderStaticItem(&scene.maze.static.items[node.indices.static], &scene.texture)
 
             // Proceed to the right subtree
-            index = node.indices.right
+            index, cell = node.indices.right, &scene.cells[index][1]
         } else {
             // Camera is to the left of the root item - traverse the right subtree first
-            camera.traverse(scene, node.indices.right)
+            camera.traverse(scene, node.indices.right, &scene.cells[index][1])
 
             // Render the root item
             camera.renderStaticItem(&scene.maze.static.items[node.indices.static], &scene.texture)
 
             // Proceed to the left subtree
-            index = node.indices.left
+            index, cell = node.indices.left, &scene.cells[index][0]
         }
     }
+
+    // Render the leaf
+    camera.renderCell(cell)
 }
 
 fn renderFPS() {
@@ -315,4 +433,154 @@ fn (scene: ^Scene) getHumanLocation*(): mat::Vec {
         }       
     }
     return {50.0, 50.0, -1.0}
+}
+
+fn circle(poly: []mat::Vec): (mat::Vec, real) {
+    var center: mat::Vec
+    for _, p in poly {
+        center = center.add(p.div(len(poly)))
+    }
+
+    radius := 0.0
+    for _, p in poly {
+        if p.sub(center).norm() > radius {
+            radius = p.sub(center).norm()
+        }
+    }
+
+    return center, radius
+}
+
+fn (group: ^Group) contains(p: mat::Vec): bool {
+    inside := false
+    for _, e in group.edges {
+        if (e[0][1] > p[1]) != (e[1][1] > p[1]) && e[0][0] + (p[1] - e[0][1]) / (e[1][1] - e[0][1]) * (e[1][0] - e[0][0]) > p[0] {
+            inside = !inside
+        }
+    }
+    return inside
+}
+
+fn mkTiled(img: image::Image): image::Image {
+    src := img.getData()
+    w, h := trunc(img.getDims().x), trunc(img.getDims().y)
+
+    var row, data: []uint32
+    for y := 0; y < h; y++ {
+        src[y * w] = src[y * w + 1]
+        for i := 0; i < tiles; i++ {
+            row = append(row, slice(src, y * w, (y + 1) * w))
+        }
+    }
+
+    for i := 0; i < tiles; i++ {
+        data = append(data, row)
+    }
+
+    res, err := image::mk(data, {w * tiles, h * tiles})
+    std::exitif(err)
+    return res
+}
+
+fn (scene: ^Scene) mkMips(name: str): []image::Image {
+    var mips: []image::Image
+    for _, item in scene.texture.items {
+        if item.name.data == name {
+            for level := 0; level < len(item.bitmaps); level++ {
+                mips = append(mips, mkTiled(scene.texture.getNamedTexture(name, level)))
+            }
+        }
+    }
+    return mips
+}
+
+fn (scene: ^Scene) mkGroups(): []Group {
+    var groups: []Group
+    index := map[str]int{}
+    mips := map[str][]image::Image{}
+
+    for _, item in scene.maze.static.items {
+        sides := map[int]int{}
+        for t, tex in item.textures {
+            if t == 2 || t == 3 || tex.data == "" {
+                continue
+            }
+
+            height := item.heights[t < 2 ? 1 : 0]
+            key := sprintf("%d %s", height, tex.data)
+            if !validkey(index, key) {
+                if !validkey(mips, tex.data) {
+                    mips[tex.data] = scene.mkMips(tex.data)
+                }
+                index[key] = len(groups)
+                groups = append(groups, Group{height: height, mips: mips[tex.data]})
+            }
+            sides[index[key]] |= 1 << (t % 2)
+        }
+
+        for g, mask in sides {
+            if mask != 3 {
+                groups[g].edges = append(groups[g].edges, [2]mat::Vec{mazes::fromMaze(item.line.start), mazes::fromMaze(item.line.end)})
+            }
+        }
+    }
+
+    sort(groups, true, height)
+    return groups
+}
+
+fn mkCell(poly: []mat::Vec, groups: []Group): Cell {
+    var cell: Cell
+    if len(poly) < 3 {
+        return cell
+    }
+
+    center, radius := circle(poly)
+    up := true
+
+    for _, group in groups {
+        if group.contains(center) {
+            if len(group.mips) > 0 {
+                cell.planes = append(cell.planes, Plane{mazes::fromMaze({0, 0}, group.height)[2], up, group.mips})
+            }
+            up = !up
+        }
+    }
+
+    for i := floor((center[0] - radius) / chunkSize); i * chunkSize < center[0] + radius; i++ {
+        for j := floor((center[1] - radius) / chunkSize); j * chunkSize < center[1] + radius; j++ {
+            sub := clip(clip(clip(clip(poly, {1, 0, 0}, -i * chunkSize), {-1, 0, 0}, (i + 1) * chunkSize), {0, 1, 0}, -j * chunkSize), {0, -1, 0}, (j + 1) * chunkSize)
+            if len(sub) >= 3 {
+                c, r := circle(sub)
+                cell.chunks = append(cell.chunks, Chunk{sub, {(i + 1) * chunkSize, j * chunkSize, 0}, c, r})
+            }
+        }
+    }
+
+    return cell
+}
+
+fn (scene: ^Scene) mkCells(index: int, poly: []mat::Vec, groups: []Group) {
+    node := scene.maze.bsp.items[index]
+    a, b := mazes::fromMaze(node.line.start), mazes::fromMaze(node.line.end)
+    children := [2]int{node.indices.left, node.indices.right}
+
+    for i, child in children {
+        k := mat::Vec{b[1] - a[1], a[0] - b[0], 0}.mul(1 - 2 * i)
+        sub := clip(poly, k, -k.dot(a))
+
+        if child == -1 {
+            scene.cells[index][i] = mkCell(sub, groups)
+        } else {
+            scene.mkCells(child, sub, groups)
+        }
+    }
+}
+
+fn (scene: ^Scene) buildSurfaces*() {
+    rect := scene.maze.static.header.rect
+    a, b := mazes::fromMaze(rect.min), mazes::fromMaze(rect.max)
+
+    scene.cells = make([][2]Cell, len(scene.maze.bsp.items))
+    scene.mkCells(0, {a, {a[0], b[1], 0}, b, {b[0], a[1], 0}}, scene.mkGroups())
 }

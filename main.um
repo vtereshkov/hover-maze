@@ -68,6 +68,8 @@ fn init*() {
     scene.texture.read(texFile)
     std::fclose(texFile)
 
+    scene.buildSurfaces()
+
     state.pos = scene.getHumanLocation()
     state.rot = mat::Vec{0.0, 0.0, 90.0}.mul(gfx::deg).toAttMat()
 

@@ -426,7 +426,7 @@ fn (this: ^Texture) read*(f: std::File) {
     }       
 }
 
-fn (this: ^Texture) getNamedTexture(name: str, logScale: int = 0): image::Image {
+fn (this: ^Texture) getNamedTexture*(name: str, logScale: int = 0): image::Image {
     if !this.dummyTexture.validate() {
         this.dummyTexture = image::mk({0x777777FF}, {1, 1}).item0
     }
