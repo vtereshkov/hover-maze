@@ -356,6 +356,10 @@ fn (camera: ^Camera) renderChunk(chunk: ^Chunk, plane: ^Plane) {
         }
     }
 
+    if plane.height == camera.pos[2] {
+        return
+    }
+
     texels := plane.mips[0].getDims().x / chunkSize * depth / camera.near * sqrt(depth / fabs(plane.height - camera.pos[2]))
     level := 0
     for texels >= 2.0 && level < len(plane.mips) - 1 {
