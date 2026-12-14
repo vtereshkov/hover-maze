@@ -25,6 +25,7 @@ const (
     deg* = std::pi / 180.0
     tiles = 4
     chunkSize = tiles * 2.56
+    lod = 0.5
 )
 
 type (
@@ -32,13 +33,12 @@ type (
 
     Plane = struct {
         height: real
-        up: bool
         mips: []image::Image
     }
 
     Chunk = struct {
         poly: []mat::Vec
-        origin, center: mat::Vec
+        corner, center: mat::Vec
         radius: real
     }
 
@@ -322,7 +322,15 @@ fn clip(poly: []mat::Vec, k: mat::Vec, k0: real): []mat::Vec {
     return res
 }
 
+fn square(poly: []mat::Vec, corner: mat::Vec, size: real): []mat::Vec {
+    return clip(clip(clip(clip(poly, {1, 0, 0}, -corner[0]), {-1, 0, 0}, corner[0] + size), {0, 1, 0}, -corner[1]), {0, -1, 0}, corner[1] + size)
+}
+
 fn (camera: ^Camera) renderChunk(chunk: ^Chunk, plane: ^Plane) {
+    if plane.height == camera.pos[2] {
+        return
+    }
+
     poly := chunk.poly
 
     for _, k in camera.frustum {
@@ -338,10 +346,12 @@ fn (camera: ^Camera) renderChunk(chunk: ^Chunk, plane: ^Plane) {
         }
     }
 
-    if len(poly) < 3 {
-        return
+    if len(poly) >= 3 {
+        camera.renderPoly(chunk, plane, poly, chunk.corner, chunkSize)
     }
+}
 
+fn (camera: ^Camera) renderPoly(chunk: ^Chunk, plane: ^Plane, poly: []mat::Vec, corner: mat::Vec, size: real) {
     screen := make([]th::Vf2, len(poly))
     uv := make([]th::Vf2, len(poly))
     depth := 1e9
@@ -349,14 +359,21 @@ fn (camera: ^Camera) renderChunk(chunk: ^Chunk, plane: ^Plane) {
     for i, p in poly {
         v := camera.invRot.mulv(mat::Vec{p[0], p[1], plane.height}.sub(camera.pos))
         screen[i] = camera.perspective(v)
-        uv[i] = th::Vf2{p[1] - chunk.origin[1], chunk.origin[0] - p[0]}.divf(chunkSize)
+        uv[i] = th::Vf2{p[1] - chunk.corner[1], chunk.corner[0] + chunkSize - p[0]}.divf(chunkSize)
 
         if v[0] < depth {
             depth = v[0]
         }
     }
 
-    if plane.height == camera.pos[2] {
+    if size > lod * depth {
+        for q := 0; q < 4; q++ {
+            c := corner.add(mat::Vec{q % 2, q / 2, 0}.mul(size / 2))
+            sub := square(poly, c, size / 2)
+            if len(sub) >= 3 {
+                camera.renderPoly(chunk, plane, sub, c, size / 2)
+            }
+        }
         return
     }
 
@@ -376,10 +393,13 @@ fn (camera: ^Camera) renderChunk(chunk: ^Chunk, plane: ^Plane) {
 }
 
 fn (camera: ^Camera) renderCell(cell: ^Cell) {
-    n := len(cell.planes)
-    for i := 0; i < 2 * n; i++ {
-        plane := &cell.planes[i < n ? i : 2 * n - 1 - i]
-        if plane.up == (i < n) && plane.up == (plane.height > camera.pos[2]) {
+    n := 0
+    for n < len(cell.planes) && cell.planes[n].height > camera.pos[2] {
+        n++
+    }
+
+    for i, plane^ in cell.planes {
+        if i == n - 1 || i == n {
             for _, chunk^ in cell.chunks {
                 camera.renderChunk(chunk, plane)
             }
@@ -456,13 +476,17 @@ fn circle(poly: []mat::Vec): (mat::Vec, real) {
 }
 
 fn (group: ^Group) contains(p: mat::Vec): bool {
-    inside := false
+    dist, side := 1e9, 0.0
     for _, e in group.edges {
-        if (e[0][1] > p[1]) != (e[1][1] > p[1]) && e[0][0] + (p[1] - e[0][1]) / (e[1][1] - e[0][1]) * (e[1][0] - e[0][0]) > p[0] {
-            inside = !inside
+        d := e[1].sub(e[0])
+        t := d.dot(p.sub(e[0])) / d.dot(d)
+        r := p.sub(e[0].add(d.mul(t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t)))).norm()
+        s := d.cross(p.sub(e[0]))[2] / d.norm()
+        if r < dist - 1e-6 || r < dist + 1e-6 && fabs(s) > fabs(side) {
+            dist, side = r, s
         }
     }
-    return inside
+    return side < 0.0
 }
 
 fn mkTiled(img: image::Image): image::Image {
@@ -524,7 +548,8 @@ fn (scene: ^Scene) mkGroups(): []Group {
 
         for g, mask in sides {
             if mask != 3 {
-                groups[g].edges = append(groups[g].edges, [2]mat::Vec{mazes::fromMaze(item.line.start), mazes::fromMaze(item.line.end)})
+                e := [2]mat::Vec{mazes::fromMaze(item.line.start), mazes::fromMaze(item.line.end)}
+                groups[g].edges = append(groups[g].edges, [2]mat::Vec{e[mask - 1], e[2 - mask]})
             }
         }
     }
@@ -540,23 +565,20 @@ fn mkCell(poly: []mat::Vec, groups: []Group): Cell {
     }
 
     center, radius := circle(poly)
-    up := true
 
     for _, group in groups {
-        if group.contains(center) {
-            if len(group.mips) > 0 {
-                cell.planes = append(cell.planes, Plane{mazes::fromMaze({0, 0}, group.height)[2], up, group.mips})
-            }
-            up = !up
+        if len(group.mips) > 0 && group.contains(center) {
+            cell.planes = append(cell.planes, Plane{mazes::fromMaze({0, 0}, group.height)[2], group.mips})
         }
     }
 
     for i := floor((center[0] - radius) / chunkSize); i * chunkSize < center[0] + radius; i++ {
         for j := floor((center[1] - radius) / chunkSize); j * chunkSize < center[1] + radius; j++ {
-            sub := clip(clip(clip(clip(poly, {1, 0, 0}, -i * chunkSize), {-1, 0, 0}, (i + 1) * chunkSize), {0, 1, 0}, -j * chunkSize), {0, -1, 0}, (j + 1) * chunkSize)
+            corner := mat::Vec{i * chunkSize, j * chunkSize, 0}
+            sub := square(poly, corner, chunkSize)
             if len(sub) >= 3 {
                 c, r := circle(sub)
-                cell.chunks = append(cell.chunks, Chunk{sub, {(i + 1) * chunkSize, j * chunkSize, 0}, c, r})
+                cell.chunks = append(cell.chunks, Chunk{sub, corner, c, r})
             }
         }
     }
